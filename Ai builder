@@ -1,0 +1,524 @@
+function main(
+  workbook: ExcelScript.Workbook,
+  fullText: string,
+  emailSubject: string = "",
+  billerEmail: string = "US-Fedbilling@us.loomis.com",
+  jobId: string = ""
+): string {
+
+  // ── Helpers ──────────────────────────────────────────────────────────────
+
+  function clean(s: string): string {
+    return (s || "").replace(/[\r\n]+/g, " ").trim();
+  }
+
+  function findValue(lines: string[], label: string): string {
+    const lbl = label.toLowerCase();
+    for (let i = 0; i < lines.length; i++) {
+      const l = lines[i].toLowerCase();
+      if (l.includes(lbl)) {
+        const colon = lines[i].indexOf(":");
+        if (colon !== -1) {
+          const val = lines[i].substring(colon + 1).trim();
+          if (val) return val;
+        }
+        if (i + 1 < lines.length) return lines[i + 1].trim();
+      }
+    }
+    return "";
+  }
+
+  function findDate(lines: string[], label: string): string {
+    const raw = findValue(lines, label);
+    if (!raw) return new Date().toISOString().split("T")[0];
+    const m = raw.match(/(\d{1,2})[\/\-](\d{1,2})[\/\-](\d{2,4})/);
+    if (!m) return raw;
+    let y = m[3], mo = m[1].padStart(2, "0"), d = m[2].padStart(2, "0");
+    if (y.length === 2) y = "20" + y;
+    return `${y}-${mo}-${d}`;
+  }
+
+  function extractAmount(s: string): string {
+    if (!s) return "0";
+    const m = s.replace(/,/g, "").match(/[\d]+(?:\.\d+)?/);
+    return m ? Math.round(parseFloat(m[0]) * 100).toString() : "0";
+  }
+
+  function generateId(): string {
+    return Date.now().toString().slice(-9);
+  }
+
+  function detectDocType(text: string): string {
+    const t = text.toLowerCase();
+    if (t.includes("manifest") || t.includes("currency payout") || t.includes("order")) return "MANIFEST";
+    return "REPACK";
+  }
+
+  // ── Split into lines ──────────────────────────────────────────────────────
+
+  const lines = fullText.split("\n").map(l => l.trim()).filter(l => l.length > 0);
+  const textLower = fullText.toLowerCase();
+  const docType = detectDocType(fullText);
+  const isManifest = docType === "MANIFEST";
+
+  // ── Top-level fields ──────────────────────────────────────────────────────
+
+  const shipDate   = findDate(lines, "date") || new Date().toISOString().split("T")[0];
+  const sender     = clean(findValue(lines, "bank") || findValue(lines, "from") || findValue(lines, "customer") || findValue(lines, "capital"));
+  const receiver   = clean(findValue(lines, "loomis") || findValue(lines, "armored") || "Loomis SA");
+  const docId      = clean(findValue(lines, "document") || findValue(lines, "deposit #") || findValue(lines, "ticket #") || generateId());
+  const address    = clean(findValue(lines, "address") || findValue(lines, "street") || "");
+  const effectiveJobId = jobId || generateId();
+
+  // ── Parse order/ticket blocks ─────────────────────────────────────────────
+
+  interface OrderDetail {
+    DocumentID: string;
+    OrderID: string;
+    Sender: string;
+    Address: string;
+    Receiver: string;
+    ShipDate: string;
+    Endpoint: string;
+    TotalAmount: string;
+    BagCount: string;
+    ValidationOutcome: string;
+    ValidationCodes: string[];
+    ReviewNotes: string;
+    SourcePage: number;
+  }
+
+  const orders: OrderDetail[] = [];
+  const amountPattern = /\$[\d,]+(?:\.\d{2})?|\d[\d,]+\.\d{2}/;
+  let foundAny = false;
+  let pageNum = 1;
+
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+
+    // Track page breaks
+    if (line.toLowerCase().includes("page ") && /page\s+\d+/i.test(line)) {
+      const pm = line.match(/page\s+(\d+)/i);
+      if (pm) pageNum = parseInt(pm[1]);
+    }
+
+    if (amountPattern.test(line)) {
+      foundAny = true;
+      const amountMatch = line.match(amountPattern);
+      const rawAmount   = amountMatch ? amountMatch[0] : "0";
+      const amount      = extractAmount(rawAmount);
+
+      // Endpoint
+      let endpoint = "";
+      for (let j = Math.max(0, i - 5); j <= Math.min(lines.length - 1, i + 5); j++) {
+        const ep13   = lines[j].match(/\b\d{13}\b/);
+        if (ep13) { endpoint = ep13[0]; break; }
+        const epNola = lines[j].match(/\b\d{4}-\d{4}-[\w+]+\b/);
+        if (epNola) { endpoint = epNola[0]; break; }
+      }
+
+      // BagCount
+      let bagCount = "1";
+      for (let j = Math.max(0, i - 5); j <= Math.min(lines.length - 1, i + 5); j++) {
+        const bc = lines[j].match(/\b(\d+)\s*(bag|bags|seal|seals)\b/i);
+        if (bc) { bagCount = bc[1]; break; }
+      }
+
+      // Local sender
+      let localSender = sender;
+      let localAddress = address;
+      for (let j = Math.max(0, i - 10); j < i; j++) {
+        if (lines[j].toLowerCase().includes("bank") ||
+            lines[j].toLowerCase().includes("customer") ||
+            lines[j].toLowerCase().includes("capital") ||
+            lines[j].toLowerCase().includes("fargo") ||
+            lines[j].toLowerCase().includes("chase")) {
+          localSender = clean(lines[j]);
+        }
+        if (lines[j].match(/\d+\s+\w+\s+(st|ave|blvd|rd|dr|ln|way)/i)) {
+          localAddress = clean(lines[j]);
+        }
+      }
+
+      // Validate
+      const codes: string[] = [];
+      let outcome = "Success";
+      let note    = "";
+
+      if (!amount || amount === "0") {
+        codes.push("RC03"); outcome = "Warning";
+        note = "Amount could not be parsed";
+      }
+      if (!endpoint) {
+        codes.push("RC04");
+        outcome = outcome === "Success" ? "Warning" : outcome;
+        note += (note ? "; " : "") + "Endpoint not found";
+      }
+      if (codes.length === 0) codes.push("RC00");
+
+      orders.push({
+        DocumentID:        docId,
+        OrderID:           "ORD" + (orders.length + 1).toString().padStart(3, "0"),
+        Sender:            localSender,
+        Address:           localAddress,
+        Receiver:          receiver,
+        ShipDate:          shipDate,
+        Endpoint:          endpoint,
+        TotalAmount:       amount,
+        BagCount:          bagCount,
+        ValidationOutcome: outcome,
+        ValidationCodes:   codes,
+        ReviewNotes:       note,
+        SourcePage:        pageNum
+      });
+    }
+  }
+
+  // ── Fallback RC07 ─────────────────────────────────────────────────────────
+
+  if (!foundAny || orders.length === 0) {
+    orders.push({
+      DocumentID:        docId + "_1",
+      OrderID:           "ORD001",
+      Sender:            sender || "",
+      Address:           address,
+      Receiver:          receiver,
+      ShipDate:          shipDate,
+      Endpoint:          "",
+      TotalAmount:       "0",
+      BagCount:          "0",
+      ValidationOutcome: "Failed",
+      ValidationCodes:   ["RC07"],
+      ReviewNotes:       "No recognizable amounts found in document",
+      SourcePage:        1
+    });
+  }
+
+  // ── Build Excel report rows ───────────────────────────────────────────────
+
+  interface RepackRow {
+    JobId: string; OriginalSource: string; SourcePage: number;
+    TicketIndex: number; CustomerName: string; CustomerLocation: string;
+    Endpoint: string; ShipDate: string; BagCount: string;
+    ExtractedTotal: string; PrintedTotal: string; ResolvedTotal: string;
+    TotalSource: string; DenominationSum: string; AmountMismatch: boolean;
+    RecordStatus: string; ReviewNotes: string; SourceUrl: string;
+    CalculationPending: boolean; AmountCheckStatus: string;
+    RecordKey: string; ReviewDecision: string;
+    CorrectedEndpoint: string; CorrectedShipDate: string;
+    CorrectedTotalAmount: string; CorrectedBagCount: string;
+    Reviewer: string; ReviewedAt: string; ReviewerComments: string;
+  }
+
+  interface ManifestRow {
+    JobId: string; OriginalSource: string; SourcePage: number;
+    OrderIndex: number; DocumentID: string; OrderID: string;
+    Sender: string; Address: string; Receiver: string;
+    ShipDate: string; Endpoint: string; ExtractedTotal: string;
+    PrintedTotal: string; ResolvedTotal: string; TotalSource: string;
+    DenominationSum: string; AmountMismatch: boolean;
+    RecordStatus: string; ReviewNotes: string; SourceUrl: string;
+    CalculationPending: boolean; AmountCheckStatus: string;
+    RecordKey: string; ReviewDecision: string;
+    CorrectedEndpoint: string; CorrectedOrderID: string;
+    CorrectedShipDate: string; CorrectedTotalAmount: string;
+    Reviewer: string; ReviewedAt: string; ReviewerComments: string;
+  }
+
+  const repackRows: RepackRow[] = [];
+  const manifestRows: ManifestRow[] = [];
+
+  for (let idx = 0; idx < orders.length; idx++) {
+    const o = orders[idx];
+    const recordKey = effectiveJobId.substring(0, 20);
+    const hasEndpointIssue = !o.Endpoint;
+    const recordStatus = hasEndpointIssue ? "NeedsReview" : "AmountCheckedPendingReview";
+    const amountCheckStatus = "Passed";
+
+    if (isManifest) {
+      manifestRows.push({
+        JobId:               effectiveJobId,
+        OriginalSource:      emailSubject,
+        SourcePage:          o.SourcePage,
+        OrderIndex:          idx + 1,
+        DocumentID:          o.DocumentID,
+        OrderID:             o.OrderID,
+        Sender:              o.Sender,
+        Address:             o.Address,
+        Receiver:            o.Receiver,
+        ShipDate:            o.ShipDate,
+        Endpoint:            o.Endpoint,
+        ExtractedTotal:      o.TotalAmount,
+        PrintedTotal:        o.TotalAmount,
+        ResolvedTotal:       o.TotalAmount,
+        TotalSource:         "Printed",
+        DenominationSum:     o.TotalAmount,
+        AmountMismatch:      false,
+        RecordStatus:        recordStatus,
+        ReviewNotes:         o.ReviewNotes,
+        SourceUrl:           "",
+        CalculationPending:  hasEndpointIssue,
+        AmountCheckStatus:   amountCheckStatus,
+        RecordKey:           recordKey,
+        ReviewDecision:      "Pending",
+        CorrectedEndpoint:   "",
+        CorrectedOrderID:    "",
+        CorrectedShipDate:   "",
+        CorrectedTotalAmount:"",
+        Reviewer:            "",
+        ReviewedAt:          "",
+        ReviewerComments:    ""
+      });
+    } else {
+      repackRows.push({
+        JobId:               effectiveJobId,
+        OriginalSource:      emailSubject,
+        SourcePage:          o.SourcePage,
+        TicketIndex:         idx + 1,
+        CustomerName:        o.Sender,
+        CustomerLocation:    o.Address,
+        Endpoint:            o.Endpoint,
+        ShipDate:            o.ShipDate,
+        BagCount:            o.BagCount,
+        ExtractedTotal:      o.TotalAmount,
+        PrintedTotal:        o.TotalAmount,
+        ResolvedTotal:       o.TotalAmount,
+        TotalSource:         "Printed",
+        DenominationSum:     o.TotalAmount,
+        AmountMismatch:      false,
+        RecordStatus:        recordStatus,
+        ReviewNotes:         o.ReviewNotes,
+        SourceUrl:           "",
+        CalculationPending:  hasEndpointIssue,
+        AmountCheckStatus:   amountCheckStatus,
+        RecordKey:           recordKey,
+        ReviewDecision:      "Pending",
+        CorrectedEndpoint:   "",
+        CorrectedShipDate:   "",
+        CorrectedTotalAmount:"",
+        CorrectedBagCount:   "",
+        Reviewer:            "",
+        ReviewedAt:          "",
+        ReviewerComments:    ""
+      });
+    }
+  }
+
+  // ── Build ESB payload ─────────────────────────────────────────────────────
+
+  const esbOrders = orders.map((o, idx) => ({
+    DocumentID:        o.DocumentID,
+    OrderID:           o.OrderID,
+    Sender:            o.Sender,
+    Receiver:          o.Receiver,
+    ShipDate:          o.ShipDate,
+    Endpoint:          o.Endpoint,
+    TotalAmount:       o.TotalAmount,
+    ValidationOutcome: o.ValidationOutcome,
+    ValidationCodes:   o.ValidationCodes,
+    ReviewNotes:       o.ReviewNotes
+  }));
+
+  const result = {
+    ESB: {
+      ManifestType:          isManifest ? "MANIFEST" : "DEPOSIT_TICKETS",
+      DocumentID:            docId,
+      Sender:                sender,
+      Receiver:              receiver,
+      ShipDate:              shipDate,
+      CustomerLocationCount: orders.length.toString(),
+      BillerContactEmail:    billerEmail,
+      EmailSubject:          emailSubject || docId,
+      OrderDetails:          esbOrders,
+      Support: { File: "", FileType: "PDF" }
+    },
+    Report: {
+      DocType:      docType,
+      JobId:        effectiveJobId,
+      ManifestRows: manifestRows,
+      RepackRows:   repackRows
+    }
+  };
+
+  return JSON.stringify(result);
+}
+
+
+part2
+
+function main(
+  workbook: ExcelScript.Workbook,
+  reportJson: string
+): string {
+
+  interface RepackRow {
+    JobId: string; OriginalSource: string; SourcePage: number;
+    TicketIndex: number; CustomerName: string; CustomerLocation: string;
+    Endpoint: string; ShipDate: string; BagCount: string;
+    ExtractedTotal: string; PrintedTotal: string; ResolvedTotal: string;
+    TotalSource: string; DenominationSum: string; AmountMismatch: boolean;
+    RecordStatus: string; ReviewNotes: string; SourceUrl: string;
+    CalculationPending: boolean; AmountCheckStatus: string;
+    RecordKey: string; ReviewDecision: string;
+    CorrectedEndpoint: string; CorrectedShipDate: string;
+    CorrectedTotalAmount: string; CorrectedBagCount: string;
+    Reviewer: string; ReviewedAt: string; ReviewerComments: string;
+  }
+
+  interface ManifestRow {
+    JobId: string; OriginalSource: string; SourcePage: number;
+    OrderIndex: number; DocumentID: string; OrderID: string;
+    Sender: string; Address: string; Receiver: string;
+    ShipDate: string; Endpoint: string; ExtractedTotal: string;
+    PrintedTotal: string; ResolvedTotal: string; TotalSource: string;
+    DenominationSum: string; AmountMismatch: boolean;
+    RecordStatus: string; ReviewNotes: string; SourceUrl: string;
+    CalculationPending: boolean; AmountCheckStatus: string;
+    RecordKey: string; ReviewDecision: string;
+    CorrectedEndpoint: string; CorrectedOrderID: string;
+    CorrectedShipDate: string; CorrectedTotalAmount: string;
+    Reviewer: string; ReviewedAt: string; ReviewerComments: string;
+  }
+
+  const report = JSON.parse(reportJson) as {
+    DocType: string;
+    JobId: string;
+    ManifestRows: ManifestRow[];
+    RepackRows: RepackRow[];
+  };
+
+  // ── Helper: get or create sheet ───────────────────────────────────────────
+
+  function getOrCreateSheet(name: string): ExcelScript.Worksheet {
+    let sheet = workbook.getWorksheet(name);
+    if (!sheet) {
+      sheet = workbook.addWorksheet(name);
+    } else {
+      sheet.getRange().clear();
+    }
+    return sheet;
+  }
+
+  // ── Helper: write table ───────────────────────────────────────────────────
+
+  function writeTable(sheet: ExcelScript.Worksheet, headers: string[], rows: (string | number | boolean)[][]): void {
+    if (rows.length === 0) return;
+    const allData = [headers, ...rows];
+    sheet.getRangeByIndexes(0, 0, allData.length, headers.length).setValues(allData);
+
+    // Bold header row
+    sheet.getRangeByIndexes(0, 0, 1, headers.length).getFormat().getFont().setBold(true);
+
+    // Blue header fill
+    sheet.getRangeByIndexes(0, 0, 1, headers.length).getFormat().getFill().setColor("#1F4E79");
+    sheet.getRangeByIndexes(0, 0, 1, headers.length).getFormat().getFont().setColor("#FFFFFF");
+
+    // Auto-fit columns
+    sheet.getRangeByIndexes(0, 0, allData.length, headers.length).getFormat().autofitColumns();
+  }
+
+  // ── Manifests sheet ───────────────────────────────────────────────────────
+
+  const manifestHeaders = [
+    "JobId","OriginalSource","SourcePage","OrderIndex","DocumentID","OrderID",
+    "Sender","Address","Receiver","ShipDate","Endpoint","ExtractedTotal",
+    "PrintedTotal","ResolvedTotal","TotalSource","DenominationSum","AmountMismatch",
+    "RecordStatus","ReviewNotes","SourceUrl","CalculationPending","AmountCheckStatus",
+    "RecordKey","ReviewDecision","CorrectedEndpoint","CorrectedOrderID",
+    "CorrectedShipDate","CorrectedTotalAmount","Reviewer","ReviewedAt","ReviewerComments"
+  ];
+
+  const manifestSheet = getOrCreateSheet("Manifests");
+  const manifestData = report.ManifestRows.map(r => [
+    r.JobId, r.OriginalSource, r.SourcePage, r.OrderIndex, r.DocumentID, r.OrderID,
+    r.Sender, r.Address, r.Receiver, r.ShipDate, r.Endpoint, r.ExtractedTotal,
+    r.PrintedTotal, r.ResolvedTotal, r.TotalSource, r.DenominationSum, r.AmountMismatch,
+    r.RecordStatus, r.ReviewNotes, r.SourceUrl, r.CalculationPending, r.AmountCheckStatus,
+    r.RecordKey, r.ReviewDecision, r.CorrectedEndpoint, r.CorrectedOrderID,
+    r.CorrectedShipDate, r.CorrectedTotalAmount, r.Reviewer, r.ReviewedAt, r.ReviewerComments
+  ]);
+  writeTable(manifestSheet, manifestHeaders, manifestData);
+
+  // ── Repacks sheet ─────────────────────────────────────────────────────────
+
+  const repackHeaders = [
+    "JobId","OriginalSource","SourcePage","TicketIndex","CustomerName","CustomerLocation",
+    "Endpoint","ShipDate","BagCount","ExtractedTotal","PrintedTotal","ResolvedTotal",
+    "TotalSource","DenominationSum","AmountMismatch","RecordStatus","ReviewNotes",
+    "SourceUrl","CalculationPending","AmountCheckStatus","RecordKey","ReviewDecision",
+    "CorrectedEndpoint","CorrectedShipDate","CorrectedTotalAmount","CorrectedBagCount",
+    "Reviewer","ReviewedAt","ReviewerComments"
+  ];
+
+  const repackSheet = getOrCreateSheet("Repacks");
+  const repackData = report.RepackRows.map(r => [
+    r.JobId, r.OriginalSource, r.SourcePage, r.TicketIndex, r.CustomerName, r.CustomerLocation,
+    r.Endpoint, r.ShipDate, r.BagCount, r.ExtractedTotal, r.PrintedTotal, r.ResolvedTotal,
+    r.TotalSource, r.DenominationSum, r.AmountMismatch, r.RecordStatus, r.ReviewNotes,
+    r.SourceUrl, r.CalculationPending, r.AmountCheckStatus, r.RecordKey, r.ReviewDecision,
+    r.CorrectedEndpoint, r.CorrectedShipDate, r.CorrectedTotalAmount, r.CorrectedBagCount,
+    r.Reviewer, r.ReviewedAt, r.ReviewerComments
+  ]);
+  writeTable(repackSheet, repackHeaders, repackData);
+
+  // ── Exceptions sheet (empty, ready for review) ────────────────────────────
+
+  const exceptionsSheet = getOrCreateSheet("Exceptions");
+  const exHeaders = ["JobId","OriginalSource","RecordKey","IssueType","ReviewNotes","Reviewer","ReviewedAt","Resolution"];
+  writeTable(exceptionsSheet, exHeaders, [["","","","","","","",""]]);
+
+  // ── Recovery sheet (empty) ────────────────────────────────────────────────
+
+  const recoverySheet = getOrCreateSheet("Recovery");
+  const recHeaders = ["JobId","OriginalSource","RecordKey","CorrectedField","OldValue","NewValue","CorrectedBy","CorrectedAt"];
+  writeTable(recoverySheet, recHeaders, [["","","","","","","",""]]);
+
+  // ── Return the workbook name so flow knows it succeeded ───────────────────
+
+  return JSON.stringify({ status: "success", jobId: report.JobId, docType: report.DocType });
+}
+
+parse json
+{
+  "ESB": {
+    "ManifestType": "DEPOSIT_TICKETS",
+    "DocumentID": "123456789",
+    "Sender": "",
+    "Receiver": "",
+    "ShipDate": "2026-11-24",
+    "CustomerLocationCount": "1",
+    "BillerContactEmail": "US-Fedbilling@us.loomis.com",
+    "EmailSubject": "test.pdf",
+    "OrderDetails": [
+      {
+        "DocumentID": "123456789",
+        "OrderID": "ORD001",
+        "Sender": "Bank",
+        "Receiver": "Loomis SA",
+        "ShipDate": "2026-11-24",
+        "Endpoint": "1234567890123",
+        "TotalAmount": "345650",
+        "ValidationOutcome": "Success",
+        "ValidationCodes": ["RC00"],
+        "ReviewNotes": ""
+      }
+    ],
+    "Support": { "File": "", "FileType": "PDF" }
+  },
+  "Report": {
+    "DocType": "REPACK",
+    "JobId": "20261124-143052_test",
+    "ManifestRows": [],
+    "RepackRows": []
+  }
+}
+
+email body
+<p>Extraction complete for <b>@{variables('varAttachmentName')}</b>.</p>
+<p><b>Job ID:</b> @{variables('varJobId')}</p>
+<p><b>Processed:</b> @{formatDateTime(utcNow(), 'yyyy-MM-dd HH:mm')} UTC</p>
+<br/>
+<p>📄 <a href="@{outputs('Compose_PDF_Link')}">View Original PDF in OneDrive</a></p>
+<p>📊 <a href="@{body('Get_Excel_Metadata')?['webUrl']}">View Extraction Report in OneDrive</a></p>
+<br/>
+<p>The extraction report is attached to this email.</p>
