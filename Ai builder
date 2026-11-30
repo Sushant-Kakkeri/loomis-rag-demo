@@ -522,3 +522,12 @@ email body
 <p>📊 <a href="@{body('Get_Excel_Metadata')?['webUrl']}">View Extraction Report in OneDrive</a></p>
 <br/>
 <p>The extraction report is attached to this email.</p>
+
+
+Extraction complete for: [varAttachmentName dynamic content]
+
+📄 Original PDF: [Expression: body('Get_PDF_Share_Link')?['link']?['webUrl']]
+
+📊 Extraction Excel: [Expression: body('Get_Excel_Share_Link')?['link']?['webUrl']]
+
+Job ID: [varJobId dynamic content]
